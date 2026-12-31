@@ -1,0 +1,14 @@
+# Versions the app was tested with; the Docker build installs exactly these.
+streamlit==1.68.0
+streamlit-webrtc==0.79.1
+streamlit-image-coordinates==0.4.1
+ultralytics==8.4.244
+lap==0.5.14
+opencv-python==5.0.0.93
+numpy==2.5.4
+transformers==5.27.1
+accelerate==1.16.0
+safetensors==0.8.0
+av==19.1.0
+faster-whisper==1.2.1
+huggingface_hub==2.7.0

@@ -1,0 +1,25 @@
+# For a Linux host with an NVIDIA GPU and the NVIDIA Container Toolkit.
+services:
+  vizolearn:
+    build: .
+    image: vizolearn
+    # WebRTC video needs a direct network path, so share the host's network.
+    network_mode: host
+    environment:
+      # Only this machine can open the app. Browsers allow the camera on localhost.
+      STREAMLIT_SERVER_ADDRESS: 127.0.0.1
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - hf-cache:/home/app/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  hf-cache:
