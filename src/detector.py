@@ -6,6 +6,8 @@ import threading
 
 import torch
 
+from src import config
+
 
 @dataclass(frozen=True)
 class Detection:
@@ -20,7 +22,9 @@ class Detection:
 
 
 class ObjectDetector:
-    def __init__(self, model_name: str = "yolo11n.pt", confidence: float = 0.40) -> None:
+    def __init__(
+        self, model_name: str = "yolo11n.pt", confidence: float = config.CONF, imgsz: int = config.IMGSZ
+    ) -> None:
         # Lazy import keeps lightweight unit tests (crop/selection utilities)
         # usable even when ultralytics is not installed. torch itself is
         # imported at module level (see top of file) since device_name
@@ -30,6 +34,7 @@ class ObjectDetector:
         self.device = 0 if torch.cuda.is_available() else "cpu"
         self.model = YOLO(model_name)
         self.confidence = float(confidence)
+        self.imgsz = int(imgsz)
         self._lock = threading.Lock()
 
     @property
@@ -44,7 +49,7 @@ class ObjectDetector:
                 source=frame,
                 device=self.device,
                 conf=self.confidence,
-                imgsz=640,
+                imgsz=self.imgsz,
                 persist=True,
                 tracker="bytetrack.yaml",
                 verbose=False,

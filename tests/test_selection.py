@@ -5,7 +5,7 @@ they run fast and need no GPU, webcam, or downloaded model.
 """
 from __future__ import annotations
 
-from src.selection import Selection, find_by_track_id, hit_test
+from src.selection import Selection, find_by_track_id, hit_test, to_frame_point
 
 
 def _det(track_id, box, name="thing"):
@@ -69,20 +69,33 @@ def test_find_by_track_id_returns_none_when_absent():
     assert find_by_track_id(detections, 99) is None
 
 
-def test_selection_class_tracks_selected_id_across_frames():
+def test_selection_follows_the_same_object_across_frames():
     sel = Selection()
     frame1 = [_det(7, (0, 0, 20, 20))]
-    matched = sel.select_at(frame1, x=10, y=10)
-    assert matched["track_id"] == 7
+    sel.select(hit_test(frame1, x=10, y=10))
 
-    # Next frame: same track_id, object has moved — current() should still
-    # resolve it by track_id rather than needing another click.
-    frame2 = [_det(7, (5, 5, 25, 25))]
-    assert sel.current(frame2)["track_id"] == 7
+    # Next frame: the object has moved but keeps its track ID.
+    frame2 = [_det(8, (0, 0, 9, 9)), _det(7, (5, 5, 25, 25))]
+    assert sel.current(frame2)["box"] == (5, 5, 25, 25)
 
 
 def test_selection_clear_resets_current():
     sel = Selection()
-    sel.select_at([_det(3, (0, 0, 10, 10))], x=5, y=5)
+    sel.select(_det(3, (0, 0, 10, 10)))
     sel.clear()
     assert sel.current([_det(3, (0, 0, 10, 10))]) is None
+
+
+def test_selection_of_untracked_object_follows_nothing():
+    sel = Selection()
+    sel.select(_det(None, (0, 0, 10, 10)))
+    assert sel.current([_det(None, (0, 0, 10, 10))]) is None
+
+
+def test_click_is_scaled_to_frame_pixels():
+    click = {"x": 240, "y": 135, "width": 480, "height": 270}
+    assert to_frame_point(click, 960, 540) == (480, 270)
+
+
+def test_click_without_display_size_is_used_as_is():
+    assert to_frame_point({"x": 12, "y": 30}, 960, 540) == (12, 30)
