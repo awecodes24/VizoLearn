@@ -1,4 +1,8 @@
+from __future__ import annotations
+
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -6,53 +10,39 @@ import av
 import cv2
 import numpy as np
 import streamlit as st
-from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 from streamlit_image_coordinates import streamlit_image_coordinates
+from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 
+from src import config
 from src.crop import crop_detection
 from src.detector import ObjectDetector
 from src.explain import answer_question, explain_object
-from src.selection import hit_test
-from src.voice_ui import answer_voice_controls
+from src.frames import annotate, limit_width
+from src.selection import Selection, hit_test, to_frame_point
 from src.vision import describe_image
+from src.voice_ui import answer_voice_controls
 
 ROOT = Path(__file__).resolve().parent
 MODEL_PATH = ROOT / "yolo11n.pt"
 
+QUICK_QUESTIONS = {
+    "How does it work?": "How does this object work? Explain it simply with an everyday example.",
+    "What is it for?": "What is this object mainly used for, and when would a person use it?",
+    "Fun fact": "Tell me one accurate, interesting fun fact about this object.",
+    "Teach me something surprising":
+        "Teach me one surprising but reliable thing about this object that a student would remember.",
+}
+
 st.set_page_config(
-    page_title="VisualizeLearning",
+    page_title="VizoLearn",
     page_icon="🎓",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-
 # -----------------------------------------------------------------------------
-# Styling — deliberately keeps the page close to the requested wireframe.
+# Styling
 # -----------------------------------------------------------------------------
-st.markdown("""
-<style>
-/* Make spinner text black */
-.stSpinner > div > div {
-    color: black !important;
-}
-
-.vz-followup-card { margin-top: 1rem; padding: 0.85rem 1rem 0.65rem; border: 1px solid var(--vz-border); border-radius: 14px 14px 0 0; background: var(--vz-card); }
-.vz-followup-title { font-weight: 800; color: var(--vz-text); font-size: 1rem; }
-.vz-followup-subtitle { color: var(--vz-muted); font-size: .78rem; margin-top: .2rem; }
-.vz-voice-label { display:flex; align-items:center; gap:.7rem; padding:.55rem .65rem; border:1px solid var(--vz-border); border-radius:12px; background:var(--vz-card); min-height:58px; }
-.vz-voice-icon { width:38px; height:38px; display:flex; align-items:center; justify-content:center; border-radius:10px; background:var(--vz-soft); font-size:1.15rem; }
-.vz-voice-title { font-weight:800; color:var(--vz-text); font-size:.88rem; }
-.vz-voice-hint { color:var(--vz-muted); font-size:.72rem; margin-top:.08rem; }
-.vz-voice-status { margin-top:.4rem; padding:.72rem .85rem; border:1px solid var(--vz-border); border-radius:12px; background:var(--vz-soft); color:var(--vz-text); font-size:.8rem; min-height:42px; display:flex; align-items:center; gap:.5rem; }
-.vz-status-dot { width:8px; height:8px; border-radius:50%; background:var(--vz-primary); display:inline-block; flex:0 0 auto; }
-.vz-transcript-heading { font-size:.76rem; font-weight:800; color:var(--vz-text); margin:.7rem 0 .3rem; }
-.vz-or-divider { display:flex; align-items:center; gap:.55rem; margin:.8rem 0 .55rem; color:var(--vz-muted); font-size:.65rem; font-weight:800; letter-spacing:.06em; }
-.vz-or-divider::before, .vz-or-divider::after { content:""; height:1px; background:var(--vz-border); flex:1; }
-
-</style>
-""", unsafe_allow_html=True)
-
 st.markdown(
     """
 <style>
@@ -63,9 +53,6 @@ st.markdown(
   --vz-text: #142033;
   --vz-muted: #667085;
   --vz-primary: #5b5ce2;
-  --vz-primary-dark: #4647bd;
-  --vz-soft: #f0f1ff;
-  --vz-success: #12a36f;
 }
 .stApp { background: var(--vz-bg); }
 .block-container { max-width: 1180px; padding-top: 2rem; padding-bottom: 3rem; }
@@ -74,7 +61,7 @@ st.markdown(
 .vz-brand h1 { font-size: 2.45rem; line-height: 1.1; margin: 0; color: var(--vz-text); font-weight: 800; letter-spacing: -0.03em; }
 .vz-brand p { margin: 0.45rem 0 0; color: var(--vz-muted); font-size: 1.03rem; }
 
-.vz-section {
+.vz-section, .vz-tutor {
   background: var(--vz-card);
   border: 1px solid var(--vz-border);
   border-radius: 22px;
@@ -85,9 +72,11 @@ st.markdown(
 .vz-section-title { font-size: 1.32rem; font-weight: 750; color: var(--vz-text); margin: 0; }
 .vz-section-subtitle { margin: 0.4rem 0 0; color: var(--vz-muted); font-size: .94rem; }
 
-.vz-camera-bar { display:flex; justify-content:center; margin: 1.1rem 0 .85rem; }
 .vz-camera-note { text-align:center; color:var(--vz-muted); font-size:.88rem; margin-top:.6rem; }
+.vz-small-heading { margin-top:.65rem; font-weight:800; color:var(--vz-text); font-size:.9rem; }
 
+[class*="st-key-vz-card"], .st-key-vz-selected { background: var(--vz-card); border-radius: 18px; }
+.st-key-vz-selected img { max-height: 420px; object-fit: contain; }
 .vz-selected-card {
   border: 1px solid #d9defe;
   background: linear-gradient(135deg, #f8f8ff, #f2f7ff);
@@ -97,49 +86,29 @@ st.markdown(
 .vz-selected-name { font-size: 1.55rem; font-weight: 800; color: var(--vz-text); }
 .vz-selected-meta { color: var(--vz-muted); font-size: .9rem; margin-top: .2rem; }
 
-.vz-tutor {
-  background: var(--vz-card);
-  border: 1px solid var(--vz-border);
-  border-radius: 22px;
-  padding: 1.55rem;
-  box-shadow: 0 10px 30px rgba(20,32,51,.05);
-  margin-top: 1.1rem;
-}
 .vz-tutor-title { font-size: 1.5rem; font-weight: 800; color:var(--vz-text); }
 .vz-tutor-caption { color:var(--vz-muted); margin-top:.2rem; }
-.vz-lesson-label { font-size:.78rem; letter-spacing:.12em; font-weight:800; color:var(--vz-primary); text-transform:uppercase; margin-bottom:.55rem; }
-.vz-answer-card {
-  border: 1px solid var(--vz-border);
-  border-radius: 18px;
-  padding: 1.2rem 1.25rem;
-  background: #fff;
-  margin-top: .95rem;
-}
-.vz-answer-user { color:#5b5ce2; font-weight:750; font-size:.86rem; margin-bottom:.25rem; }
-.vz-answer-tutor { color:var(--vz-text); font-weight:750; font-size:.86rem; margin-bottom:.55rem; }
-.vz-answer-text { color:#273449; font-size:1rem; line-height:1.75; white-space:pre-wrap; }
-.vz-follow-label { color:var(--vz-text); font-weight:750; font-size:.9rem; margin-top:1rem; margin-bottom:.35rem; }
+.vz-lesson-label { font-size:.86rem; font-weight:800; color:var(--vz-primary); }
+.vz-answer-user { color:var(--vz-primary); font-weight:750; font-size:.86rem; }
+.vz-answer-tutor { color:var(--vz-text); font-weight:750; font-size:.86rem; }
+.vz-follow-label { color:var(--vz-text); font-weight:750; font-size:.9rem; margin-top:.5rem; }
 
 .vz-empty {
   text-align:center;
   padding: 1.6rem 1rem;
+  margin-top: 1rem;
   color:var(--vz-muted);
   border:1px dashed #cfd6e4;
   border-radius:16px;
   background:#fbfcff;
 }
 
-/* Make ordinary Streamlit buttons feel like deliberate product controls. */
-.stButton > button, .stDownloadButton > button {
-  border-radius: 12px !important;
-  min-height: 42px !important;
-  font-weight: 700 !important;
-}
+.stButton > button { border-radius: 12px !important; min-height: 42px !important; font-weight: 700 !important; }
 </style>
 
 <div class="vz-brand">
-  <h1>Visual Learn</h1>
-  <p>Point and Learn</p>
+  <h1>VizoLearn</h1>
+  <p>Point and learn</p>
 </div>
 """,
     unsafe_allow_html=True,
@@ -147,48 +116,39 @@ st.markdown(
 
 
 class VizoVideoProcessor(VideoProcessorBase):
-    def __init__(self, confidence: float = 0.40):
-        self.detector = ObjectDetector(str(MODEL_PATH), confidence=confidence)
-        self.latest_frame: np.ndarray | None = None
-        # Clean, pre-annotation frame — used for cropping so the vision model
-        # never sees the drawn bounding box or confidence-label text.
+    def __init__(self) -> None:
+        self.detector = ObjectDetector(str(MODEL_PATH))
+        self.selection = Selection()
+        self.latest_frame: np.ndarray | None = None  # with boxes, for the preview
+        # Clean frame: crops come from this, so box labels never reach BLIP.
         self.latest_clean_frame: np.ndarray | None = None
         self.latest_detections: list[dict[str, Any]] = []
+        self.detect_ms = 0.0
         self.lock = threading.Lock()
-        self.frames = 0
         self.last_error: str | None = None
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
-        image = frame.to_ndarray(format="bgr24")
+        image = limit_width(frame.to_ndarray(format="bgr24"), config.FRAME_MAX_WIDTH)
         try:
+            started = time.perf_counter()
             detections = self.detector.detect(image)
-            annotated = self._annotate(image.copy(), detections)
+            elapsed = (time.perf_counter() - started) * 1000
+            annotated = annotate(image.copy(), detections, self.selection.track_id)
             with self.lock:
                 self.latest_frame = annotated
                 self.latest_clean_frame = image
                 self.latest_detections = detections
-                self.frames += 1
+                # Smoothed so the figure on screen is readable.
+                self.detect_ms = elapsed if not self.detect_ms else 0.9 * self.detect_ms + 0.1 * elapsed
                 self.last_error = None
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
         except Exception as exc:
             with self.lock:
-                self.latest_frame = image.copy()
-                self.latest_clean_frame = image.copy()
+                self.latest_frame = image
+                self.latest_clean_frame = image
                 self.latest_detections = []
                 self.last_error = str(exc)
             return av.VideoFrame.from_ndarray(image, format="bgr24")
-
-    @staticmethod
-    def _annotate(frame: np.ndarray, detections: list[dict[str, Any]]) -> np.ndarray:
-        for d in detections:
-            x1, y1, x2, y2 = d["box"]
-            label = f"{d['name']}  {d['confidence']:.0%}"
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (91, 92, 226), 3)
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, .58, 2)
-            top = max(0, y1 - th - 12)
-            cv2.rectangle(frame, (x1, top), (x1 + tw + 10, y1), (91, 92, 226), -1)
-            cv2.putText(frame, label, (x1 + 5, y1 - 7), cv2.FONT_HERSHEY_SIMPLEX, .58, (255,255,255), 2)
-        return frame
 
     def snapshot(self):
         with self.lock:
@@ -197,10 +157,13 @@ class VizoVideoProcessor(VideoProcessorBase):
                 None if self.latest_clean_frame is None else self.latest_clean_frame.copy(),
                 [dict(d) for d in self.latest_detections],
                 self.last_error,
-                self.frames,
+                self.detect_ms,
             )
 
 
+# -----------------------------------------------------------------------------
+# State and actions
+# -----------------------------------------------------------------------------
 def init_state() -> None:
     defaults = {
         "camera_on": False,
@@ -208,359 +171,317 @@ def init_state() -> None:
         "selected_crop": None,
         "visual_context": "",
         "explanation": "",
+        "explanation_id": "",
         "chat_history": [],
         "last_click_signature": None,
-        "last_voice_question": "",
-        "confidence": 0.40,
+        "shown_snapshot": None,
+        "picked": False,
+        "pending_explain": False,
+        "timing": "",
+        "error": "",
     }
     for key, value in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = value
+        st.session_state.setdefault(key, value)
 
 
-init_state()
+def new_id() -> str:
+    return uuid.uuid4().hex[:8]
 
 
-def reset_learning() -> None:
-    st.session_state.selected_detection = None
-    st.session_state.selected_crop = None
-    st.session_state.visual_context = ""
-    st.session_state.explanation = ""
-    st.session_state.chat_history = []
-    st.session_state.last_voice_question = ""
-    st.session_state.last_click_signature = None
+def empty(message: str) -> None:
+    st.markdown(f"<div class='vz-empty'>{message}</div>", unsafe_allow_html=True)
 
 
-def select_detection(detection: dict[str, Any], clean_frame: np.ndarray | None, padding: int = 12) -> None:
-    """Select a live detection and prepare a clean crop for the AI pipeline."""
+def select_detection(detection: dict[str, Any], clean_frame: np.ndarray | None) -> None:
+    """Remember the chosen object and a clean crop of it for the AI pipeline."""
+    crop = None if clean_frame is None else crop_detection(clean_frame, detection, padding=12)
     st.session_state.selected_detection = detection
-    if clean_frame is not None:
-        st.session_state.selected_crop = crop_detection(clean_frame, detection, padding=padding)
-    else:
-        st.session_state.selected_crop = None
+    st.session_state.selected_crop = crop
     st.session_state.visual_context = ""
     st.session_state.explanation = ""
     st.session_state.chat_history = []
-    st.session_state.last_voice_question = ""
+    st.session_state.timing = ""
+    st.session_state.error = ""
+    st.session_state.pending_explain = crop is not None and st.session_state.get("auto_explain", True)
 
 
-def analyze_selected() -> None:
-    selected = st.session_state.get("selected_detection")
-    crop = st.session_state.get("selected_crop")
-    if selected is None or crop is None:
-        st.warning("Select a detected object first.")
+def pick(detection: dict[str, Any], clean_frame: np.ndarray | None) -> None:
+    """Button callback: runs even if the object has moved on by the next frame."""
+    select_detection(detection, clean_frame)
+    st.session_state.picked = True
+
+
+def refresh_crop(processor: VizoVideoProcessor | None) -> None:
+    """Use a newer crop of the selected object if it is still being tracked."""
+    if processor is None:
         return
-    try:
-        with st.spinner("Looking closely at the object…"):
-            context = describe_image(crop)
-        with st.spinner("Building a personalized lesson…"):
-            explanation = explain_object(selected["name"], context)
-        st.session_state.visual_context = context
-        st.session_state.explanation = explanation
-        st.session_state.chat_history = []
-        st.session_state.last_voice_question = ""
-        st.rerun()
-    except Exception as exc:
-        st.error(f"AI analysis failed: {exc}")
+    _, clean_frame, detections, _, _ = processor.snapshot()
+    processor.selection.select(st.session_state.selected_detection)
+    current = processor.selection.current(detections)
+    if current is not None and clean_frame is not None:
+        st.session_state.selected_detection = current
+        st.session_state.selected_crop = crop_detection(clean_frame, current, padding=12)
 
 
-def ask_quick_question(question: str) -> None:
-    selected = st.session_state.get("selected_detection")
+def explain_selected() -> None:
+    selected = st.session_state.selected_detection
+    with st.spinner("Looking at the object and writing the lesson…"):
+        try:
+            started = time.perf_counter()
+            context = describe_image(st.session_state.selected_crop)
+            described = time.perf_counter()
+            lesson = explain_object(selected["name"], context)
+            finished = time.perf_counter()
+        except Exception as exc:
+            st.session_state.error = f"AI analysis failed: {exc}"
+        else:
+            # Saved inside the spinner: a rerun request cannot drop a finished lesson.
+            st.session_state.error = ""
+            st.session_state.visual_context = context
+            st.session_state.explanation = lesson
+            st.session_state.explanation_id = new_id()
+            st.session_state.chat_history = []
+            st.session_state.timing = (
+                f"Described in {described - started:.1f} s, explained in {finished - described:.1f} s."
+            )
+        st.session_state.pending_explain = False
+    st.rerun()
+
+
+def ask(question: str) -> None:
+    """Answer a quick or follow-up question and add it to the lesson."""
+    selected = st.session_state.selected_detection
+    crop = st.session_state.selected_crop
     if selected is None:
         return
-    try:
-        with st.spinner("💡 Thinking…"):
+    with st.spinner("Thinking…"):
+        try:
+            if not st.session_state.visual_context and crop is not None:
+                st.session_state.visual_context = describe_image(crop)
             answer = answer_question(
                 selected["name"],
-                st.session_state.get("visual_context", ""),
-                st.session_state.get("chat_history", []),
+                st.session_state.visual_context,
+                [{"role": m["role"], "content": m["content"]} for m in st.session_state.chat_history],
                 question,
+                lesson=st.session_state.explanation,
             )
-        if not st.session_state.get("explanation"):
-            st.session_state.explanation = answer
-            st.session_state.chat_history = []
+        except Exception as exc:
+            st.session_state.error = f"I couldn't answer that right now: {exc}"
         else:
-            st.session_state.chat_history.extend(
-                [
+            st.session_state.error = ""
+            if not st.session_state.explanation:
+                st.session_state.explanation = answer
+                st.session_state.explanation_id = new_id()
+                st.session_state.pending_explain = False
+            else:
+                st.session_state.chat_history += [
                     {"role": "user", "content": question},
-                    {"role": "assistant", "content": answer},
+                    {"role": "assistant", "content": answer, "id": new_id()},
                 ]
+    st.rerun()
+
+
+@st.fragment(run_every="0.8s")
+def live_view(ctx) -> None:
+    """Clickable preview and object buttons, refreshed without rerunning the page."""
+    if st.session_state.picked:
+        st.session_state.picked = False
+        st.rerun()  # the whole page, so the selection appears below
+
+    processor = ctx.video_processor if ctx.state.playing else None
+    if processor is None:
+        empty("Allow camera access to start the detector.")
+        return
+
+    selected = st.session_state.selected_detection
+    processor.selection.select(selected)
+    frame, clean_frame, detections, error, detect_ms = processor.snapshot()
+    if error:
+        st.warning(f"Frame-processing issue: {error}")
+    if frame is None:
+        empty("Preparing the camera…")
+        return
+
+    click = streamlit_image_coordinates(
+        cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+        key="vizolearn-click-target",
+        width="stretch",
+        cursor="crosshair",
+        image_format="JPEG",
+        jpeg_quality=80,
+    )
+    shown = st.session_state.shown_snapshot
+    st.session_state.shown_snapshot = (clean_frame, detections)
+    if click:
+        signature = (click["x"], click["y"], click.get("unix_time"))
+        if signature != st.session_state.last_click_signature:
+            st.session_state.last_click_signature = signature
+            # Test against the frame that was on screen when the user clicked.
+            seen_frame, seen = shown or (clean_frame, detections)
+            x, y = to_frame_point(click, seen_frame.shape[1], seen_frame.shape[0])
+            matched = hit_test(seen, x, y)
+            if matched is not None:
+                select_detection(matched, seen_frame)
+                st.rerun()
+            st.toast("Click inside a box to select that object.")
+
+    if detections:
+        st.markdown("<div class='vz-small-heading'>Detected right now</div>", unsafe_allow_html=True)
+        # Ordered and keyed by track ID, so a button stays put while its object is in view.
+        ordered = sorted(detections, key=lambda d: (d["track_id"] is None, d["track_id"] or 0))
+        columns = st.columns(4)
+        for i, detection in enumerate(ordered):
+            track = detection["track_id"]
+            columns[i % 4].button(
+                f"🎯 {detection['name']}" + ("" if track is None else f" #{track}"),
+                key=f"pick-new-{i}" if track is None else f"pick-{track}",
+                on_click=pick,
+                args=(detection, clean_frame),
+                width="stretch",
             )
-        st.rerun()
-    except Exception as exc:
-        st.error(f"I couldn't answer that right now: {exc}")
+    else:
+        st.info("Nothing detected yet. Move the camera a little or get closer.")
+
+    note = f"{len(detections)} object(s) detected. Detector: {detect_ms:.0f} ms per frame."
+    if selected and selected.get("track_id") is not None:
+        if processor.selection.current(detections):
+            note += f" Following your {selected['name']}."
+        else:
+            note += f" Lost sight of your {selected['name']}; select it again to follow it."
+    st.markdown(f"<div class='vz-camera-note'>{note}</div>", unsafe_allow_html=True)
 
 
 # -----------------------------------------------------------------------------
-# 1. EXACT requested starting section: no "Live camera" section.
+# Camera
 # -----------------------------------------------------------------------------
+init_state()
+
 st.markdown(
     """
 <div class="vz-section">
   <div class="vz-section-title">Click the object you want to learn about</div>
-  <div class="vz-section-subtitle">Turn the camera on, point it at your surroundings, then tap an object box or choose it from the live object buttons below.</div>
+  <div class="vz-section-subtitle">Turn the camera on, point it at your surroundings, then click an object box or choose it from the buttons below the picture.</div>
 </div>
 """,
     unsafe_allow_html=True,
 )
 
-camera_col_l, camera_col, camera_col_r = st.columns([1, 1, 1])
-with camera_col:
-    st.markdown("<div class='vz-camera-bar'>", unsafe_allow_html=True)
-    camera_label = "Stop Camera" if st.session_state.camera_on else "Start Camera"
+_, middle, _ = st.columns([1, 1.2, 1])
+with middle:
+    st.toggle("Explain as soon as I pick an object", value=True, key="auto_explain")
+    st.toggle("Read new answers aloud", value=True, key="auto_read")
     if st.button(
-        camera_label,
-        type="primary" if not st.session_state.camera_on else "secondary",
-        use_container_width=True,
+        "Stop Camera" if st.session_state.camera_on else "Start Camera",
+        type="secondary" if st.session_state.camera_on else "primary",
+        width="stretch",
         key="camera_toggle_button",
-        help="Start or stop the live camera and object detection.",
     ):
         st.session_state.camera_on = not st.session_state.camera_on
+        # Track IDs start again with each camera session, so stop following.
+        if st.session_state.selected_detection:
+            st.session_state.selected_detection = {**st.session_state.selected_detection, "track_id": None}
         st.rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
 
-camera_on = st.session_state.camera_on
-
-if not camera_on:
-    st.markdown(
-        "<div class='vz-empty'><strong>Camera is off.</strong><br>Turn it on using the centered toggle above to begin object detection.</div>",
-        unsafe_allow_html=True,
-    )
+live_processor = None
+if not st.session_state.camera_on:
+    empty("<strong>Camera is off.</strong><br>Press Start Camera to begin.")
 else:
-    # No standalone heading: the camera lives ONLY inside the click-object section.
-    confidence = float(st.session_state.get("confidence", 0.40))
     ctx = webrtc_streamer(
-        key="visualizeLearning-camera",
+        key="vizolearn-camera",
         mode=WebRtcMode.SENDRECV,
         media_stream_constraints={"video": {"width": 1280, "height": 720}, "audio": False},
-        video_processor_factory=lambda: VizoVideoProcessor(confidence=confidence),
+        video_processor_factory=VizoVideoProcessor,
         desired_playing_state=True,
         async_processing=True,
     )
-
-    @st.fragment(run_every="0.8s")
-    def click_surface() -> None:
-        processor = ctx.video_processor if ctx.state.playing else None
-        if processor is None:
-            st.markdown(
-                "<div class='vz-empty'>Allow camera access to start the interactive detector.</div>",
-                unsafe_allow_html=True,
-            )
-            return
-
-        frame, clean_frame, detections, error, _ = processor.snapshot()
-        if error:
-            st.warning(f"Frame-processing issue: {error}")
-        if frame is None:
-            st.markdown("<div class='vz-empty'>Preparing the camera…</div>", unsafe_allow_html=True)
-            return
-
-        # `frame` (annotated, with boxes drawn) is used for the clickable
-        # preview so the user can see what to click. `clean_frame` (no boxes
-        # or labels burned in) is what gets cropped and sent to the vision
-        # model, so its description is never contaminated by overlay text.
-        h, w = frame.shape[:2]
-        display_width = min(980, w)
-        scale = display_width / w
-        display_h = int(round(h * scale))
-        preview = cv2.resize(frame, (display_width, display_h), interpolation=cv2.INTER_AREA)
-
-        click = streamlit_image_coordinates(
-            preview,
-            key="visualizeLearning-click-target",
-            width=display_width,
-            cursor="crosshair",
-        )
-
-        if detections:
-            st.markdown("<div style='margin-top:.65rem;font-weight:800;color:var(--vz-text);'>Detected right now</div>", unsafe_allow_html=True)
-            object_cols = st.columns(min(4, len(detections)))
-            for idx, detection in enumerate(detections):
-                x1, y1, x2, y2 = detection["box"]
-                label = f"{detection['name']} · {detection['confidence']:.0%}"
-                with object_cols[idx % len(object_cols)]:
-                    if st.button(
-                        f"🎯 {label}",
-                        key=f"live-object-{detection.get('track_id', 'noid')}-{idx}",
-                        use_container_width=True,
-                        help=f"Select the {detection['name']} at ({x1}, {y1})",
-                    ):
-                        crop_source = clean_frame if clean_frame is not None else frame
-                        select_detection(detection, crop_source)
-                        st.rerun()
-        else:
-            st.info("No objects are confidently detected yet. Move the camera slightly or get closer.")
-
-        st.markdown(
-            f"<div class='vz-camera-note'>{len(detections)} object(s) detected · Click the box or tap an object button</div>",
-            unsafe_allow_html=True,
-        )
-
-        if click:
-            signature = (int(click["x"]), int(click["y"]), int(click.get("unix_time", 0)))
-            if signature != st.session_state.last_click_signature:
-                st.session_state.last_click_signature = signature
-                raw_x = int(round(click["x"] / scale))
-                raw_y = int(round(click["y"] / scale))
-                matched = hit_test(detections, raw_x, raw_y)
-                if matched is not None:
-                    crop_source = clean_frame if clean_frame is not None else frame
-                    select_detection(matched, crop_source)
-                    st.rerun()
-                else:
-                    st.toast("Click inside a detected bounding box to select an object.")
-
-    click_surface()
-
+    live_view(ctx)
+    live_processor = ctx.video_processor if ctx.state.playing else None
 
 # -----------------------------------------------------------------------------
-# Selected object + Analyze button.
+# Selected object
 # -----------------------------------------------------------------------------
 selected = st.session_state.selected_detection
 crop = st.session_state.selected_crop
 
 if selected is None:
-    st.markdown(
-        "<div class='vz-empty' style='margin-top:1rem'>Your selected object will appear here after you click one in the camera.</div>",
-        unsafe_allow_html=True,
-    )
+    empty("Your selected object will appear here after you pick one in the camera.")
 else:
-    st.markdown("<div class='vz-section'>", unsafe_allow_html=True)
-    left, right = st.columns([1, 1.55], gap="large")
-    with left:
-        if crop is not None:
-            st.image(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), use_container_width=True)
-    with right:
-        st.markdown(
-            f"<div class='vz-selected-card'><div class='vz-selected-name'>{selected['name']}</div><div class='vz-selected-meta'>Detected with {selected['confidence']:.0%} confidence · ready to teach</div></div>",
-            unsafe_allow_html=True,
-        )
-        st.write("")
-        if st.button("Analyze & Teach Me", type="primary", use_container_width=True, key="analyze_button"):
-            analyze_selected()
+    with st.container(border=True, key="vz-selected"):
+        left, right = st.columns([1, 1.55], gap="large")
+        with left:
+            if crop is not None:
+                st.image(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB), width="stretch")
+        with right:
+            st.markdown(
+                f"<div class='vz-selected-card'><div class='vz-selected-name'>{selected['name']}</div>"
+                f"<div class='vz-selected-meta'>Detected with {selected['confidence']:.0%} confidence</div></div>",
+                unsafe_allow_html=True,
+            )
+            st.write("")
+            label = "Explain again" if st.session_state.explanation else "Analyze & Teach Me"
+            if st.button(label, type="primary", width="stretch", key="analyze_button"):
+                refresh_crop(live_processor)
+                st.session_state.pending_explain = st.session_state.selected_crop is not None
 
-        st.markdown("<div style='margin-top:.85rem;font-size:.86rem;font-weight:800;color:var(--vz-text);'>Or jump straight into learning</div>", unsafe_allow_html=True)
-        q1, q2 = st.columns(2)
-        with q1:
-            if st.button("How does it work?", use_container_width=True, key="quick-how"):
-                if not st.session_state.visual_context and crop is not None:
-                    try:
-                        st.session_state.visual_context = describe_image(crop)
-                    except Exception:
-                        pass
-                ask_quick_question("How does this object work? Explain it simply with an everyday example.")
-            if st.button("Fun fact", use_container_width=True, key="quick-fun"):
-                if not st.session_state.visual_context and crop is not None:
-                    try:
-                        st.session_state.visual_context = describe_image(crop)
-                    except Exception:
-                        pass
-                ask_quick_question("Tell me one accurate, interesting fun fact about this object.")
-        with q2:
-            if st.button("What is it for?", use_container_width=True, key="quick-use"):
-                if not st.session_state.visual_context and crop is not None:
-                    try:
-                        st.session_state.visual_context = describe_image(crop)
-                    except Exception:
-                        pass
-                ask_quick_question("What is this object mainly used for, and when would a person use it?")
-            if st.button("Teach me something surprising", use_container_width=True, key="quick-surprise"):
-                if not st.session_state.visual_context and crop is not None:
-                    try:
-                        st.session_state.visual_context = describe_image(crop)
-                    except Exception:
-                        pass
-                ask_quick_question("Teach me one surprising but reliable thing about this object that a student would remember.")
-    st.markdown("</div>", unsafe_allow_html=True)
+            st.markdown("<div class='vz-small-heading'>Or jump straight into learning</div>", unsafe_allow_html=True)
+            columns = st.columns(2)
+            for i, (label, question) in enumerate(QUICK_QUESTIONS.items()):
+                if columns[i % 2].button(label, width="stretch", key=f"quick-{i}"):
+                    ask(question)
 
+if st.session_state.pending_explain and st.session_state.selected_crop is not None:
+    explain_selected()
+
+if st.session_state.error:
+    st.error(st.session_state.error)
 
 # -----------------------------------------------------------------------------
-# 2. Tutor workspace — one continuous panel exactly as requested.
-#
-# The initial lesson and every follow-up Q&A pair are treated as one ordered
-# list of "answer cards" so that exactly one rule decides which card shows
-# the follow-up section: whichever card is rendered last. Every card gets
-# its own speaker button regardless of position.
+# Tutor: the lesson, then each question and answer. Every card can be read
+# aloud; only the last one has the follow-up inputs.
 # -----------------------------------------------------------------------------
 if st.session_state.explanation:
     st.markdown(
         """
 <div class="vz-tutor">
   <div class="vz-tutor-title">Tutor Workspace</div>
-  <div class="vz-tutor-caption">Learn about the selected object, listen to any answer, and keep asking follow-up questions from the same panel.</div>
+  <div class="vz-tutor-caption">Listen to any answer and keep asking follow-up questions.</div>
 </div>
 """,
         unsafe_allow_html=True,
     )
 
-    # Build the ordered list of cards: the lesson first, then each Q&A pair.
-    cards: list[dict[str, str]] = [
-        {"kind": "lesson", "user": "", "answer": st.session_state.explanation}
+    history = st.session_state.chat_history
+    cards = [{"id": st.session_state.explanation_id, "user": None, "answer": st.session_state.explanation}]
+    cards += [
+        {"id": history[i + 1]["id"], "user": history[i]["content"], "answer": history[i + 1]["content"]}
+        for i in range(0, len(history) - 1, 2)
     ]
-    for idx in range(0, len(st.session_state.chat_history), 2):
-        user_message = st.session_state.chat_history[idx]
-        assistant_message = (
-            st.session_state.chat_history[idx + 1]
-            if idx + 1 < len(st.session_state.chat_history)
-            else None
-        )
-        if assistant_message is None:
-            continue
-        cards.append(
-            {
-                "kind": "qa",
-                "user": user_message["content"],
-                "answer": assistant_message["content"],
-            }
-        )
 
     new_question = ""
-    last_index = len(cards) - 1
-
     for i, card in enumerate(cards):
-        is_last = i == last_index
-        st.markdown("<div class='vz-answer-card'>", unsafe_allow_html=True)
-
-        if card["kind"] == "lesson":
-            st.markdown("<div class='vz-lesson-label'>Object Lesson</div>", unsafe_allow_html=True)
-        else:
-            st.markdown(
-                f"<div class='vz-answer-user'>You</div><div class='vz-answer-text'>{card['user']}</div>",
-                unsafe_allow_html=True,
+        is_last = i == len(cards) - 1
+        is_lesson = card["user"] is None
+        with st.container(border=True, key=f"vz-card-{card['id']}"):
+            # st.markdown escapes raw HTML, so typed or generated text cannot inject markup.
+            if is_lesson:
+                st.markdown("<div class='vz-lesson-label'>Object lesson</div>", unsafe_allow_html=True)
+            else:
+                st.markdown("<div class='vz-answer-user'>You</div>", unsafe_allow_html=True)
+                st.markdown(card["user"])
+                st.markdown("<div class='vz-answer-tutor'>VizoLearn</div>", unsafe_allow_html=True)
+            st.markdown(card["answer"])
+            if is_lesson and st.session_state.timing:
+                st.caption(st.session_state.timing)
+            result = answer_voice_controls(
+                text=card["answer"],
+                key=f"card-{card['id']}",
+                answer_id=card["id"],
+                autoplay=is_last and st.session_state.auto_read,
+                show_question=is_last,
+                placeholder="Ask a follow-up question…" if is_lesson else "Continue the conversation…",
             )
-            st.markdown("<div class='vz-answer-tutor'>VisualizeLearning</div>", unsafe_allow_html=True)
+            if is_last:
+                new_question = result.question
 
-        st.markdown(f"<div class='vz-answer-text'>{card['answer']}</div>", unsafe_allow_html=True)
-
-        # Every card gets a speaker button. Only the LAST card gets the
-        # follow-up question section — this is what show_question controls.
-        voice_result = answer_voice_controls(
-            text=card["answer"],
-            key=f"answer-voice-{i}",
-            show_question=is_last,
-            placeholder="Ask a follow-up question…" if card["kind"] == "lesson" else "Continue the conversation…",
-        )
-        st.markdown("</div>", unsafe_allow_html=True)
-
-        if is_last and voice_result.question:
-            new_question = voice_result.question
-
-    if new_question and new_question != st.session_state.last_voice_question:
-        st.session_state.last_voice_question = new_question
-        try:
-            with st.spinner("Thinking…"):
-                answer = answer_question(
-                    selected["name"],
-                    st.session_state.visual_context,
-                    st.session_state.chat_history,
-                    new_question,
-                )
-        except Exception as exc:
-            answer = f"I couldn't answer that right now: {exc}"
-        st.session_state.chat_history.extend(
-            [
-                {"role": "user", "content": new_question},
-                {"role": "assistant", "content": answer},
-            ]
-        )
-        st.rerun()
+    if new_question:
+        ask(new_question)
