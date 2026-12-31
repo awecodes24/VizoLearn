@@ -24,16 +24,25 @@ def find_by_track_id(detections: list[Detection], track_id: int | None) -> Detec
 
 
 class Selection:
+    """Remembers one tracked object so it can be followed across frames."""
+
     def __init__(self) -> None:
         self.track_id: int | None = None
 
-    def select_at(self, detections: list[Detection], x: int, y: int) -> Detection | None:
-        matched = hit_test(detections, x, y)
-        self.track_id = matched.get("track_id") if matched else None
-        return matched
+    def select(self, detection: Detection | None) -> Detection | None:
+        self.track_id = detection.get("track_id") if detection else None
+        return detection
 
     def current(self, detections: list[Detection]) -> Detection | None:
         return find_by_track_id(detections, self.track_id)
 
     def clear(self) -> None:
         self.track_id = None
+
+
+def to_frame_point(click: dict[str, Any], frame_width: int, frame_height: int) -> tuple[int, int]:
+    """Map a click on the displayed preview back to frame pixels."""
+    shown_width = click.get("width") or frame_width
+    shown_height = click.get("height") or frame_height
+    return (int(round(click["x"] * frame_width / shown_width)),
+            int(round(click["y"] * frame_height / shown_height)))
