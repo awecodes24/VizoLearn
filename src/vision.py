@@ -1,17 +1,20 @@
 from __future__ import annotations
-from functools import lru_cache
-import numpy as np
-from PIL import Image
-import torch
-from transformers import BlipProcessor, BlipForConditionalGeneration
 
-MODEL_ID = "Salesforce/blip-image-captioning-base"
+from functools import lru_cache
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+from transformers import BlipForConditionalGeneration, BlipProcessor
+
+from src import config
 
 
 @lru_cache(maxsize=1)
 def _load_blip():
-    processor = BlipProcessor.from_pretrained(MODEL_ID)
-    model = BlipForConditionalGeneration.from_pretrained(MODEL_ID)
+    processor = BlipProcessor.from_pretrained(config.VISION_MODEL)
+    model = BlipForConditionalGeneration.from_pretrained(config.VISION_MODEL)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
     model.eval()
@@ -21,9 +24,9 @@ def _load_blip():
 def describe_image(crop_bgr: np.ndarray) -> str:
     if crop_bgr is None or crop_bgr.size == 0:
         return "No usable object crop was available."
-    import cv2
-    image = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    pil = Image.fromarray(image)
+    if not config.ENABLE_VISION:
+        return "No visual description (image model turned off)."
+    pil = Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
     processor, model, device = _load_blip()
     inputs = processor(images=pil, return_tensors="pt").to(device)
     with torch.inference_mode():
